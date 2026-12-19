@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 @main
@@ -14,10 +15,13 @@ enum Entry {
 }
 
 /// The menu bar icon (a sun) and the brightness panel that drops down from it.
-final class AppDelegate: NSObject, NSApplicationDelegate {
+/// The panel is a real menu, so opening it leaves the app you're working in active.
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let manager = DisplayManager()
     private var statusItem: NSStatusItem!
-    private let popover = NSPopover()
+    private let menu = NSMenu()
+    private lazy var menuHost = NSHostingView(rootView: AnyView(MenuView().environmentObject(manager)))
+    private var sizeUpdates: AnyCancellable?
     private var fallbackWindow: NSWindow?
     private var hotKeys: HotKeys?
     private let hud = BrightnessHUD()
@@ -31,19 +35,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             image?.isTemplate = true
             button.image = image
             button.toolTip = "Brightness"
-            button.target = self
-            button.action = #selector(togglePanel)
         }
 
-        popover.behavior = .transient
-        popover.animates = false
-        popover.contentViewController = NSHostingController(
-            rootView: MenuView().environmentObject(manager))
+        buildMenu()
+        statusItem.menu = menu
 
         hotKeys = HotKeys { [weak self] action in self?.handleShortcut(action) }
         manager.shortcutsAvailable = hotKeys?.allRegistered ?? false
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.reportStatusItem() }
+    }
+
+    private func buildMenu() {
+        menu.delegate = self
+        let panel = NSMenuItem()
+        panel.view = menuHost
+        menu.addItem(panel)
+
+        // While a menu is open, key equivalents only reach menu items, not SwiftUI buttons.
+        let quit = NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        quit.isHidden = true
+        quit.allowsKeyEquivalentWhenHidden = true
+        menu.addItem(quit)
+
+        // The panel's height changes when displays come and go, possibly while it's open.
+        sizeUpdates = manager.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] in self?.fitMenu() }
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) { fitMenu() }
+
+    private func fitMenu() {
+        let size = menuHost.fittingSize
+        if menuHost.frame.size != size { menuHost.setFrameSize(size) }
     }
 
     private func handleShortcut(_ action: HotKeys.Action) {
@@ -60,7 +85,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Opening the app again (Finder, Spotlight) shows the panel, even if the icon is hidden.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        showPanel()
+        // Opening a menu blocks until it closes. From a run loop block, not a main-queue one,
+        // the main queue keeps running meanwhile and the open panel stays up to date.
+        RunLoop.main.perform { self.showPanel() }
         return false
     }
 
@@ -68,15 +95,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         SoftwareDimmer.resetAll()  // never leave a monitor dimmed after quitting
     }
 
-    @objc private func togglePanel() {
-        if popover.isShown { popover.performClose(nil) } else { showPanel() }
-    }
-
     private func showPanel() {
         if let button = statusItem.button, iconIsOnScreen {
-            NSApp.activate(ignoringOtherApps: true)
-            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-            popover.contentViewController?.view.window?.makeKey()
+            button.performClick(nil)
         } else {
             showFallbackWindow()
         }
